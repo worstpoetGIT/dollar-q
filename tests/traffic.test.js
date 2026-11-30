@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { setObstacles, newCar, makeTraffic, placeWalkers, spawnCar, stepTraffic, LANES, LOT_HALF, LOT_SMALL, LOT_FULL, lotSize, startCrash, startHit, dispatchCar, sendWatcher, releaseWatcher, endCrash, carPose, turnFits, setRoadSense } from '../src/traffic.js'
+import { setObstacles, newCar, makeTraffic, placeWalkers, spawnCar, stepTraffic, LANES, LOT_HALF, LOT_SMALL, LOT_FULL, lotSize, startCrash, startHit, dispatchCar, sendWatcher, releaseWatcher, endCrash, carPose, turnFits, setRoadSense, CYCLE } from '../src/traffic.js'
 
 const seeded = (a) => () => {
   a |= 0
@@ -250,30 +250,35 @@ describe('traffic: people passing', () => {
 })
 
 describe('traffic: the signal', () => {
-  it('there is only red and green: a green ends with a red, and the next green starts only when nobody is in the crossroad', () => {
+  it('the light runs on a 30 second clock: each road has the green for 30 seconds while the other has red, then they swap, and the crossroad is nearly always empty at the swap', () => {
+    expect(CYCLE).toBe(30)
+    let swaps = 0, lingering = 0
     for (const seed of [5, 6]) {
       const rng = seeded(seed)
       const cars = fleet('city')
       const walkers = placeWalkers(8, rng)
       const tr = makeTraffic()
       for (let i = 0; i < 3; i++) spawnCar(cars, rng, true)
-      const modes = new Set()
-      let spawnIn = 0.4, last = tr.sig.mode, changes = 0, greensWhileBusy = 0
+      let spawnIn = 0.4, last = tr.sig.axis, since = 0
       for (let step = 0; step < 40 * 60 * 30; step++) {
         spawnIn -= 1 / 30
         if (spawnIn <= 0) { spawnIn = 1.8 + rng() * 2.6; spawnCar(cars, rng) }
         stepTraffic(cars, walkers, tr, 1 / 30)
-        modes.add(tr.sig.mode)
-        if (tr.sig.mode !== last) {
-          changes++
-          if (tr.sig.mode === 'green' && last === 'red' && tr.busy.x + tr.busy.z > 0) greensWhileBusy++
-          last = tr.sig.mode
+        since += 1 / 30
+        expect(tr.sig.mode).toBe('green') // (the road that has the green; the other one is red)
+        expect(tr.sig.phase).toBe(tr.sig.axis)
+        expect(tr.sig.left).toBe(0) // (no arrows: left and right turns go with the green)
+        if (tr.sig.axis !== last) {
+          expect(Math.abs(since - CYCLE)).toBeLessThan(0.1) // (30 seconds, to the frame)
+          swaps++
+          lingering += tr.busy[last]
+          last = tr.sig.axis
+          since = 0
         }
       }
-      expect([...modes].sort()).toEqual(['green', 'red']) // (no yellow)
-      expect(changes).toBeGreaterThan(20)
-      expect(greensWhileBusy).toBeLessThanOrEqual(1) // (the other road is let go only when the crossroad is empty: the one exception is a red that has lasted over twelve seconds, a very slow person or a long truck still getting round the corner)
     }
+    expect(swaps).toBeGreaterThan(150)
+    expect(lingering / swaps).toBeLessThan(0.5) // (nobody is let in unless they can be out before the green ends)
   }, 120000)
 
   it('nobody stands about on the crossroad waiting for something', () => {
@@ -448,7 +453,7 @@ describe('traffic: turning back behind a wreck', () => {
       }
       for (const c of cars) if (c.rerouted && !seenRe.has(c)) { seenRe.add(c); out.rerouted++ }
       const act = cars.filter((c) => c.active)
-      if (step * dt > (minutes * 60) / 2) { out.queue += act.filter((c) => c !== a && c !== b && c.speed < 0.05 && Math.abs(c.t) > 7).length; out.queueSteps++; out.stuck += act.filter((c) => (c.stuck || 0) > 1.5).length } // how many stand waiting beside the wreck, on average, in the second half (and how many of them are held up by the wreck itself)
+      if (step * dt > (minutes * 60) / 2 && tr.sig.axis === 'x') { out.queue += act.filter((c) => c !== a && c !== b && c.speed < 0.05 && Math.abs(c.t) > 7).length; out.queueSteps++; out.stuck += act.filter((c) => (c.stuck || 0) > 1.5).length } // how many stand waiting beside the wreck, on average, in the second half, while the wreck's road has the green (a car waiting at its red is not queueing behind the wreck), and how many of them are held up by the wreck itself
       const all = [...act, ...walkers.filter((w) => w.active)]
       for (let i = 0; i < all.length && out.overlaps.length < 3; i++) for (let j = i + 1; j < all.length; j++) {
         if (all[i] === a && all[j] === b) continue
@@ -463,13 +468,13 @@ describe('traffic: turning back behind a wreck', () => {
       setRoadSense(false) // (cars that do not know about the wreck, so a queue forms behind it)
       try {
         let turned = 0
-        for (const seed of [1, 2, 3]) {
-          const r = scene(kind, seed, 3)
+        for (const seed of [1, 2, 3, 4, 5]) {
+          const r = scene(kind, seed, 6) // (the road has the green half of the time, so fewer cars come along it than when the green was short: longer runs to see the turning back)
           expect(r.overlaps).toEqual([])
           expect(r.queue / r.queueSteps).toBeLessThan(5) // a queue forms and clears, it does not grow for ever
           turned += r.turned
         }
-        expect(turned).toBeGreaterThan(2)
+        expect(turned).toBeGreaterThan(kind === 'rear' ? 0 : 2) // (a rear-end wreck sits just past the crossroad, so the queue forms back at the light and turning back is rare there: 0 to 2 in thirty minutes of traffic; beside a head-on wreck it is 2 to 5 every six minutes)
       } finally { setRoadSense(true) }
     }, 240000)
   }
@@ -478,7 +483,7 @@ describe('traffic: turning back behind a wreck', () => {
     let rerouted = 0
     for (const kind of ['rear', 'head']) {
       for (const seed of [1, 2]) {
-        const r = scene(kind, seed, 3)
+        const r = scene(kind, seed, 6) // (the road has the green half of the time, so fewer cars come along it than when the green was short: longer runs to see the turning back)
         expect(r.overlaps).toEqual([])
         expect(r.stuck / r.queueSteps).toBeLessThan(1) // (hardly anybody is held up by the wreck)
         rerouted += r.rerouted
@@ -645,7 +650,7 @@ describe('traffic: the ambulance has priority, the police do not, and people wal
       const r = run(seed, 'ambulance')
       expect(r.started).toBe(true)
       expect(r.bad).toBe(0)
-      expect(r.waited).toBeLessThan(3.5) // (it does not wait for the green: it goes through, giving way only to whoever is on the crossroad)
+      expect(r.waited).toBeLessThan(7) // (it does not wait for its green to come round: the green is handed to it as soon as the crossroad is empty, so it waits only for the people already crossing and the cars too close to the line to stop: 3 to 6 seconds)
     }
   }, 60000)
 
@@ -802,30 +807,37 @@ describe('traffic: turning at the crossroad', () => {
     expect(seen.left).toBeGreaterThan(2)
   }, 60000)
 
-  it('a left turn only ever starts on its own arrow, never on the plain green', () => {
-    let starts = 0
+  it('a turn (left or right) only ever starts on its own road\'s green, never on the red', () => {
+    let lefts = 0, rights = 0
     const bad = []
     run('city', 5, 8, (cars, before, tr) => {
       cars.forEach((c, i) => {
-        if (before[i].arc || !c.arc || c.turn !== 'left') return
-        starts++
-        const own = c.axis + 'l' + (c.dir > 0 ? '+' : '-')
-        if (tr.sig.phase !== own) bad.push(`left turn from ${c.axis}${c.dir > 0 ? '+' : '-'} started in phase ${tr.sig.phase}`)
+        if (before[i].arc || !c.arc) return
+        if (c.turn === 'left') lefts++
+        else rights++
+        if (tr.sig.axis !== c.axis) bad.push(`${c.turn} turn from ${c.axis}${c.dir > 0 ? '+' : '-'} started on the red`)
       })
     })
-    expect(starts).toBeGreaterThan(2)
+    expect(lefts).toBeGreaterThan(2)
+    expect(rights).toBeGreaterThan(2)
     expect(bad).toEqual([])
   }, 60000)
 
-  it('the light only shows one phase at a time, and a left arrow never comes together with the same road through green', () => {
-    const phases = new Set()
-    run('city', 6, 6, (cars, before, tr) => {
-      phases.add(tr.sig.phase)
-      if (tr.sig.left !== 0) expect(tr.sig.phase).toBe(tr.sig.axis + 'l' + (tr.sig.left > 0 ? '+' : '-'))
-      else expect(tr.sig.phase).toBe(tr.sig.axis)
-    })
-    expect([...phases].some((p) => p.includes('l'))).toBe(true) // the arrows really come up
-  }, 60000)
+  it('only one road has the green at a time, whatever the vehicles are: on every map each green is a full 30 seconds', () => {
+    for (const name of ['city', 'japan', 'ice', 'court']) {
+      const roads = new Set()
+      let last = null, since = 0
+      run(name, 6, 6, (cars, before, tr) => {
+        roads.add(tr.sig.phase)
+        expect(tr.sig.left).toBe(0)
+        expect(tr.sig.phase).toBe(tr.sig.axis)
+        since += 1 / 30
+        if (last !== null && tr.sig.axis !== last) { expect(Math.abs(since - CYCLE)).toBeLessThan(0.1); since = 0 }
+        last = tr.sig.axis
+      })
+      expect([...roads].sort()).toEqual(['x', 'z'])
+    }
+  }, 120000)
 
   it('a turning vehicle keeps clear of the pole in the middle, and of every car and person: never closer than 15 cm, on every map', () => {
     const gap = (a, b) => { // the room between two rectangles (negative means they overlap)

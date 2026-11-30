@@ -734,11 +734,10 @@ export class CityScene {
     if (key === this.signalKey) return
     this.signalKey = key
     for (const h of this.signals) {
-      const through = sig.left === 0 && h.axis === sig.axis && sig.mode === 'green' // the round lamps show green only in a road's through phase, red the rest of the time
+      const through = h.axis === sig.axis && sig.mode === 'green' // green for the road that has its 30 seconds, red for the other
       const on = through ? 1 : 0 // (0: the red lamp, 1: the green one)
       h.mats.forEach((m, i) => m.color.setHex(i === on ? LIT[i ? 2 : 0] : OFF[i ? 2 : 0]))
-      const mine = sig.left === h.dir && h.axis === sig.axis && sig.mode === 'green' // this head's left arrow has its own phase
-      h.left.color.setHex(mine ? LIT[2] : ARROW_OFF)
+      h.left.color.setHex(through ? LIT[2] : ARROW_OFF) // left and right turns go with the green
       h.right.color.setHex(through ? LIT[2] : ARROW_OFF) // a right turn goes with the through light
     }
   }
