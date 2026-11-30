@@ -176,10 +176,9 @@ let reach = 0
 let fixed = [] // things that stand still beside the road: [{ x, z, r }] (lamp posts)
 export const setObstacles = (list) => { fixed = list }
 
-const GREEN = 5 // seconds a road keeps its green before it has to give way (if somebody is waiting)
 const PLAZA = 3.5 // people cross the whole crossroad area, corners included, in one go
 
-// the light: which road has it, and whether it is green or red (there is no yellow: when a green ends it is red, cars that can still stop do, the ones too close to stop carry on through, and the next green waits until the crossroad is empty)
+// the light: which road has the green (the other one has red) and how long it has had it
 export function makeTraffic(extra = 0) {
   reach = extra
   return { sig: { phase: 'x', axis: 'x', left: 0, mode: 'green', age: 0, hold: null }, busy: { x: 0, z: 0 }, want: { x: false, z: false }, lots: [], blockers: [] }
@@ -315,75 +314,55 @@ const toLine = (c) => -STOP - (pos(c) + c.hl) // how far the nose is from the st
 const inCrossroad = (c) => toLine(c) < 0 && pos(c) - c.hl < BOX + 0.15
 const committed = (c) => toLine(c) >= 0 && toLine(c) < (c.speed * c.speed) / (2 * CAR.hard) + 0.1 // too close to stop even with the brakes on full
 
-// the signal has phases. a road's "through" phase lets straight cars, right turns and walking people go. a left turn gets an arrow of its own,
-// one direction at a time, so a car turning left never crosses anybody coming the other way. the phases come round in this order, and ones
-// nobody is waiting for are skipped. it only changes once the crossroad is empty (nobody is in it, nobody is too close to stop).
-const PHASES = [
-  { id: 'x', axis: 'x', left: 0 }, { id: 'xl+', axis: 'x', left: 1 }, { id: 'xl-', axis: 'x', left: -1 },
-  { id: 'z', axis: 'z', left: 0 }, { id: 'zl+', axis: 'z', left: 1 }, { id: 'zl-', axis: 'z', left: -1 },
-]
-const LEFT_GREEN = 2.4 // seconds a left arrow stays on if somebody else is waiting
-const leftKey = (axis, dir) => axis + (dir > 0 ? '+' : '-')
+// the signal runs on a fixed clock: one road has 30 seconds of green while the other has red, then they swap. there is no yellow and no arrow phase:
+// on its green a car may go straight on, turn right or turn left (a left turn gives way to whoever comes the other way). a car only crosses the
+// stop line if it can be out of the crossroad before its green runs out, and only if nobody from the other road is still in the crossroad;
+// otherwise it waits at the line (well away from the pole in the middle) for its next green. the same on every road, every map, every vehicle.
+export const CYCLE = 30 // seconds of green for one road (and so of red for the other)
+const greenLeft = (sig) => (sig.siren ? 0 : CYCLE - sig.age) // (an ambulance on its way to a red: nobody new goes in, the green is handed over as soon as the crossroad is empty)
 
 function updateSignal(cars, walkers, tr, dt) {
-  const busy = { x: 0, z: 0 }, want = { x: false, z: false }, wantLeft = { 'x+': false, 'x-': false, 'z+': false, 'z-': false }
-  let siren = null // an ambulance on its way to the crossroad: the lights change for it
-  for (const c of cars) {
-    if (!c.active || c.crash) continue // a wreck does not count as somebody waiting or crossing
-    if (c.special === 'ambulance' && toLine(c) >= -1.5 && toLine(c) < 14) siren = c
-    if (inCrossroad(c) || committed(c)) busy[c.axis]++
-    else if (toLine(c) >= 0 && toLine(c) < 12) {
-      if (c.turn === 'left') {
-        // only the one at the head of its lane can use the arrow (the cars in front of it would be stuck at the red anyway)
-        const head = !cars.some((o) => o !== c && o.active && !o.crash && o.axis === c.axis && o.dir === c.dir && Math.abs(o.lat - c.lat) < 0.4 && toLine(o) >= 0 && toLine(o) < toLine(c))
-        if (head) wantLeft[leftKey(c.axis, c.dir)] = true
-        else want[c.axis] = true // it waits for the through green like everybody else, and the straight cars ahead of it need that too
-      } else want[c.axis] = true
-    }
-  }
-  for (const w of walkers) {
-    if (w.inPlaza) busy[w.axis]++
-    else if (w.waiting) want[w.axis] = true
-  }
+  const busy = { x: 0, z: 0 }
+  for (const c of cars) if (c.active && !c.crash && (inCrossroad(c) || c.arc)) busy[c.axis]++
+  for (const w of walkers) if (w.active && w.inPlaza) busy[w.axis]++
   const sig = tr.sig
-  const demand = (p) => (p.left ? wantLeft[leftKey(p.axis, p.left)] : want[p.axis])
-  const here = PHASES.findIndex((p) => p.id === sig.phase)
-  const elsewhere = PHASES.some((p, i) => i !== here && demand(p))
   sig.age += dt
-  if (sig.hold && (!sig.hold.active || !sig.hold.passing)) sig.hold = null
-  sig.siren = !!siren
-  if (siren) { // the cars in front of the ambulance in its lane, that wanted to turn, go straight on: nobody holds it up waiting for an arrow or for people on a crossing
-    for (const o of cars) if (o !== siren && o.active && !o.crash && !o.arc && o.turn !== 'straight' && o.road === siren.road && o.dir === siren.dir && Math.abs(o.lat - siren.lat) < 0.6 && toLine(o) < toLine(siren) && toLine(o) > -2.5) o.turn = 'straight'
-  }
-  const mine = siren && PHASES[here].axis === siren.axis && !PHASES[here].left // the siren is on the road that has the green
-  if (sig.hold) sig.mode = 'green' // somebody is overtaking through the crossroad, nobody else goes now
-  else if (siren && sig.mode === 'green') {
-    if (!mine && sig.age >= 1) { sig.mode = 'red'; sig.age = 0 } // everybody else gets a red
-  } else if (sig.mode === 'green') {
-    const limit = PHASES[here].left ? LEFT_GREEN : GREEN
-    if (elsewhere && !demand(PHASES[here]) && !busy[sig.axis] && sig.age >= 1) { sig.mode = 'red'; sig.age = 0 } // nobody here, hand over soon
-    else if (elsewhere && sig.age >= limit) { sig.mode = 'red'; sig.age = 0 }
-  } else if (sig.age >= 0.6 && ((!busy.x && !busy.z) || sig.age > 12)) { // (red for everybody until nobody is in the crossroad and nobody is too close to stop: nothing is ever left standing in the middle of it)
-    let next = (here + 1) % PHASES.length
-    for (let k = 1; k <= PHASES.length; k++) {
-      const i = (here + k) % PHASES.length
-      if (demand(PHASES[i])) { next = i; break }
-    }
-    if (siren) next = PHASES.findIndex((p) => p.axis === siren.axis && !p.left) // the green goes to the ambulance's road
-    const p = PHASES[next]
-    sig.phase = p.id
-    sig.axis = p.axis
-    sig.left = p.left
-    sig.mode = 'green'
-    sig.age = 0
-  }
+  if (sig.age >= CYCLE) { sig.axis = other(sig.axis); sig.age = Math.min(sig.age - CYCLE, 1) }
+  // the one exception to the clock: an ambulance with its siren on, coming up to a red, is let through. the green road gets no new cars, and once the crossroad is empty the green goes to the ambulance's road (its 30 seconds start then)
+  const sirenOn = () => cars.some((c) => c.active && !c.crash && c.special === 'ambulance' && c.axis !== sig.axis && toLine(c) >= -1.5 && toLine(c) < 14)
+  if (sig.age >= 1 && !busy[sig.axis] && sirenOn()) { sig.axis = other(sig.axis); sig.age = 0 }
+  sig.siren = sig.age >= 1 && sirenOn()
+  sig.phase = sig.axis
+  sig.mode = 'green'
+  sig.left = 0
+  sig.hold = null
+  // a car that has waited a few seconds up at its curve for people crossing the road it turns into: the people still at the kerb on that side hold back until it has turned (or for 25 seconds at most), so a stream of people never keeps it there for a whole green
+  sig.yield = cars.filter((c) => c.active && !c.crash && !c.arc && c.turn !== 'straight' && (c.idleGo || 0) > 4 && (c.idleGo || 0) < 25 && toLine(c) < 0.5 && c.axis === sig.axis).map((c) => ({ axis: c.axis, side: Math.sign(turnArc(c).dir2) }))
+  // a car that has waited more than 12 seconds on a green to turn left, with oncoming cars never leaving it a gap: the oncoming cars still behind their stop line hold back for a moment (it never lasts more than 40 seconds), so it gets through
+  sig.starved = cars.filter((c) => c.active && !c.crash && !c.arc && c.turn === 'left' && (c.idleGo || 0) > 12 && (c.idleGo || 0) < 40 && toLine(c) < 0.5 && toLine(c) > -3 && c.axis === sig.axis).map((c) => ({ axis: c.axis, dir: -c.dir }))
   tr.busy = busy
-  tr.want = want
 }
 
-// may this car go now? a left turn needs the arrow for its direction, everybody else needs the road's through phase
-const allows = (sig, c) => sig.mode === 'green' && sig.phase === (c.turn === 'left' ? c.axis + 'l' + (c.dir > 0 ? '+' : '-') : c.axis)
-const walkersGo = (sig, axis) => sig.mode === 'green' && sig.phase === axis && !sig.siren // people only cross in a through phase (and not while an ambulance is coming: those on the way over finish, nobody new steps out)
+// how long it takes to cover d, starting at the speed it has now and speeding up to v
+function runTime(c, d, v) {
+  const v0 = Math.min(c.speed, v), a = CAR.accel
+  const da = (v * v - v0 * v0) / (2 * a)
+  if (d <= da) return (-v0 + Math.sqrt(v0 * v0 + 2 * a * d)) / a
+  return (v - v0) / a + (d - da) / v
+}
+// how long until this car is out of the crossroad again (its tail past the far side), straight on or round its curve, with a second to spare
+function clearTime(c) {
+  if (c.turn === 'straight') return runTime(c, Math.max(0, toLine(c)) + STOP + BOX + 2 * c.hl + 0.3, c.base) + 1
+  const v = Math.min(c.base, TURN_SPEED[c.turn])
+  return runTime(c, Math.max(0, -BOX - pos(c)), c.base) + (turnArc(c).len + c.hl + 0.3) / v + 1
+}
+// is anybody from the other road (or anybody in a curve) still in the crossroad? then nobody new goes in
+const crossroadTaken = (c, cars) => cars.some((o) => o !== c && o.active && !o.crash && (o.arc ? o.arc.kind !== 'u' && !(o.axis === c.axis && o.dir === c.dir) : o.axis !== c.axis && inCrossroad(o))) // (one turning off my own lane ahead of me is followed, not waited for)
+
+// may this car go now? its road has the green, and there is time to get through before the green ends
+const allows = (sig, c) => sig.mode === 'green' && sig.axis === c.axis && greenLeft(sig) >= clearTime(c) && !(toLine(c) >= 0 && (sig.starved || []).some((h) => h.axis === c.axis && h.dir === c.dir)) // (a car behind the line holds back for a left-turner that has waited too long)
+// people cross with the green of the road they walk along, and only start if they can be over before it ends
+const walkersGo = (sig, axis, w = null) => sig.mode === 'green' && sig.axis === axis && !sig.siren && greenLeft(sig) >= (w ? (2 * PLAZA + 2 * w.hl) / (w.base * WALK.boost) + 1.5 : 0)
 
 // ---------- turning ----------
 
@@ -531,12 +510,15 @@ export function sweepClear(c, cars, walkers, sig, arc = null, why = null) { // (
       if (o.road === c.road && o.dir === c.dir && Math.abs(o.lat - c.lat) < 0.4 && o.t * c.dir < c.t * c.dir) continue // in my lane behind me: the curve never reaches it
       // two long vehicles standing at the edge of the crossroad, both waiting to turn right (right turns from opposite roads never cross, only their tails swing wide), each one in the way of the other's swing: one of them (the same one every time) goes first, the other waits for it
       if (c.turn === 'right' && o.turn === 'right' && !o.arc && o.speed < 0.05 && c.speed < 0.05 && Math.abs(o.t) < BOX + o.hl + 0.4 && Math.abs(c.t) < BOX + c.hl + 0.4 && rankOf(c) > rankOf(o)) continue
+      // two cars that both stand at the crossroad (at the stop line or up at the curve) waiting to turn (left or right, from any two arms): each one would wait for the other to "speed up" into its way, and neither would ever go.
+      // one of them (the same one every time) does not count the other's speeding up, only its body, so it goes first. the other keeps waiting for it, and once it is in its curve it waits for it to finish
+      const goesFirst = c.turn !== 'straight' && o.turn !== 'straight' && !o.arc && !c.arc && o.speed < 0.3 && c.speed < 0.3 && Math.abs(o.t) < STOP + o.hl + 0.6 && Math.abs(c.t) < STOP + c.hl + 0.6 && (o.road !== c.road || o.dir !== c.dir) && rankOf(c) > rankOf(o)
       let reach = 0.3
-      if (!o.arc && !o.crash && !(toLine(o) >= 0 && !allows(sig, o))) reach += Math.min(o.base * by, o.speed * by + 0.5 * CAR.accel * by * by) // it may speed up (unless a red holds it)
+      if (!goesFirst && !o.arc && !o.crash && !(toLine(o) >= 0 && !allows(sig, o)) && !(o.speed < 0.3 && followLimit(o, cars, CAR) < 0.4)) reach += Math.min(o.base * by, o.speed * by + 0.5 * CAR.accel * by * by) // it may speed up (unless a red holds it)
       if (rectsTouch(mine, rectOf(o, reach, 0.08))) return no(`car t=${o.t.toFixed(1)} lat=${o.lat.toFixed(2)} ${o.crash ? 'wreck' : o.arc ? 'turning' : 'driving'} s=${s.toFixed(1)}`)
     }
     for (const w of walkers) {
-      const holdsStill = w.waiting && !walkersGo(sig, w.axis) // somebody waiting at their red light is not going anywhere
+      const holdsStill = !w.inPlaza && ((w.waiting && !walkersGo(sig, w.axis)) || (sig.yield || []).some((y) => y.axis === w.axis && y.side === Math.sign(w.lat))) // somebody waiting at their red light is not going anywhere, and nor is somebody holding back at the kerb for a car that is waiting to turn
       if (rectsTouch(mine, walkerRect(w, holdsStill ? 0 : Math.max(w.speed, w.base) * by + 0.3, 0.1))) return no('person')
     }
   }
@@ -659,13 +641,18 @@ function stepCar(c, cars, walkers, tr, dt) {
 
   // (and a car that goes straight on does not start across the crossroad if a car is standing in its lane right beyond it: that would block the crossroad)
   const beyond = c.turn !== 'straight' || toLine(c) < 0 || !walkers.some((w) => w.crossing && w.axis !== c.axis && c.dir * w.lat > 0) && !cars.some((o) => o !== c && o.active && !o.arc && o.road === c.road && o.dir === c.dir && Math.abs(o.lat - c.lat) < c.hw + (o.hwe || o.hw) && pos(o) - o.hl > BOX && pos(o) - o.hl < BOX + 2 * c.hl + 1.2 && (o.crash || o.speed < 0.4))
-  const go = inCrossroad(c) || committed(c) || toLine(c) < 0 || ((allows(sig, c) || c.special === 'ambulance') && beyond) // (an ambulance does not wait for the green: whoever is in its way on the crossroad, it waits for)
   const turnAt = -BOX - pos(c) // how far the middle of a turning car is from the start of its curve
   const mayTurn = c.turn === 'straight' || turnAt > 4 || turnOK(c, cars, walkers, sig)
+  // over the stop line only with the green and time to get through (an ambulance does not wait for the green), with the crossroad free of the other road,
+  // and a turning car only once its curve is clear too: it never stands waiting in the crossroad next to the pole
+  const go = inCrossroad(c) || committed(c) || toLine(c) < 0 || ((allows(sig, c) || c.special === 'ambulance') && beyond && !crossroadTaken(c, cars) && (c.turn === 'straight' || mayTurn))
   if (!mayTurn) lim = Math.min(lim, brake(Math.max(0, turnAt - 0.05), CAR.brake)) // wait for the room before the curve
   for (const o of cars) { // somebody on the other road, or in a curve, is right in front of me (a car that stopped half over the crossroad): i wait
     if (o === c || !o.active || (!o.arc && o.road === c.road)) continue
-    if (rectsTouch(rectOf(c, (c.speed * c.speed) / (2 * CAR.brake) + 0.6, 0.05), rectOf(o, 0, 0.05))) lim = 0
+    // (only the road in front of my nose counts: a car that crept up beside me is not in front, and the two of us waiting for each other would never move)
+    const look = (c.speed * c.speed) / (2 * CAR.brake) + 0.6, nose = carPose(c)
+    const ahead = { x: nose.x + nose.hx * (c.hl + look / 2), z: nose.z + nose.hz * (c.hl + look / 2), hx: nose.hx, hz: nose.hz, hl: look / 2, hw: c.hw + 0.05 }
+    if (rectsTouch(ahead, rectOf(o, 0, 0.05))) lim = 0
   }
   if (!go) lim = Math.min(lim, brake(toLine(c) - 0.2, CAR.brake))
 
@@ -817,7 +804,8 @@ function plazaLimit(w, sig, cars) {
   w.waiting = false
   if (w.inPlaza) return w.base * WALK.boost // already on the way over, hurry a little
   const toEdge = w.dir > 0 ? -PLAZA - hi : lo - PLAZA
-  if (toEdge < 0 || toEdge > 1.5 || (walkersGo(sig, w.axis) && !carInTheWay(w, cars))) return Infinity
+  const giveWay = (sig.yield || []).some((y) => y.axis === w.axis && y.side === Math.sign(w.lat)) // a car up at its curve is waiting for this crossing to clear
+  if (toEdge < 0 || toEdge > 1.5 || (walkersGo(sig, w.axis, w) && !carInTheWay(w, cars) && !giveWay)) return Infinity
   w.waiting = true
   return brake(toEdge - 0.15, WALK.brake)
 }
